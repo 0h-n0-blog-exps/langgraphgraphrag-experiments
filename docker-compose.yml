@@ -1,0 +1,97 @@
+# [DEBUG] ============================================================
+# Agent   : architect
+# Task    : Terraform + Docker + docker-compose 設定
+# Created : 2026-02-23T22:54:39
+# Updated : 2026-02-23T23:03:03
+# [/DEBUG] ===========================================================
+
+# GPU 有構成（HAS_GPU=true かつ DOCKER_NVIDIA=true）
+# NVIDIA GeForce RTX 5060 Ti (16311 MiB) 対応
+# Docker Compose v5.0.2 以降: pull_policy: never サポート済み
+#
+# サービス構成:
+#   ollama      : GPU ローカル推論サーバー（llama3.2）
+#   ollama-init : モデル pull ジョブ（完了後終了）
+#   backend     : Python FastAPI サーバー（gpu ステージ）
+#   frontend    : Next.js フロントエンド
+
+services:
+  ollama:
+    image: ollama/ollama:0.5.13   # latest は禁止、タグ固定
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    healthcheck:
+      test: ["CMD-SHELL", "ollama list > /dev/null 2>&1 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 18   # ollama API サーバー起動まで待機（モデル pull は ollama-init が担当）
+
+  ollama-init:
+    image: curlimages/curl:8.11.1  # タグ固定。オフライン環境では事前 pull が必要
+    env_file:
+      - .env
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    # シェルリスト形式でエスケープを排除: sh -c の引数は単一引数にまとめる
+    # $OLLAMA_MODEL はコンテナの環境変数（env_file の OLLAMA_MODEL）を参照
+    command:
+      - sh
+      - -c
+      - |
+        echo '[ollama-init] モデル pull 開始' &&
+        curl -sf -X POST http://ollama:11434/api/pull \
+          -H 'Content-Type: application/json' \
+          -d "{\"name\":\"${OLLAMA_MODEL:-llama3.2}\"}" &&
+        echo '[ollama-init] モデル pull 完了'
+    depends_on:
+      ollama:
+        condition: service_healthy
+
+  backend:
+    build:
+      context: .
+      target: gpu              # multi-stage: gpu ステージを使用（NVIDIA RTX 5060 Ti）
+    ports:
+      - "9000:9000"
+    pull_policy: never
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - OLLAMA_HOST=http://ollama:11434
+    depends_on:
+      ollama-init:
+        condition: service_completed_successfully
+      ollama:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://localhost:9000/health"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "3000:3000"
+    pull_policy: never
+    env_file:
+      - .env
+    environment:
+      - API_URL=http://backend:9000
+    depends_on:
+      backend:
+        condition: service_healthy
+
+volumes:
+  ollama_data:
